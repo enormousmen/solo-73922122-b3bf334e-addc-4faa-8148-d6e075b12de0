@@ -1,0 +1,5 @@
+# 与本地实测环境锁定相同版本，保证 Docker 内行为一致
+fastapi==0.125.0
+uvicorn[standard]==0.55.0
+pydantic==1.10.27
+httpx==0.29.0
