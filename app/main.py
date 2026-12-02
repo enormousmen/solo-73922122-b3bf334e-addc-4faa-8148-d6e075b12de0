@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field, validator
 
 from .planner import MAX_REQUESTS_PER_BATCH
-from .store import StoreError
+from .store import StalePlanError, StoreError
 from . import store as store_module
 
 app = FastAPI(
@@ -59,6 +59,14 @@ class VmRequestIn(BaseModel):
 class PlanIn(BaseModel):
     move_budget: int = Field(..., ge=0, description="搬页上限")
     requests: List[VmRequestIn]
+    compute_delay_ms: int = Field(
+        0,
+        ge=0,
+        description=(
+            "测试/演示用：规划计算在锁外额外睡眠的毫秒数，用于模拟长试算期间的"
+            "并发普通页操作；生产环境保持 0"
+        ),
+    )
 
     @validator("requests")
     def _batch_size(cls, v: List[VmRequestIn]) -> List[VmRequestIn]:
@@ -111,8 +119,13 @@ def free_page(payload: FreeIn) -> dict:
 def create_plan(payload: PlanIn) -> dict:
     try:
         return store.create_plan(
-            [r.dict() for r in payload.requests], payload.move_budget
+            [r.dict() for r in payload.requests],
+            payload.move_budget,
+            compute_delay_ms=payload.compute_delay_ms,
         )
+    except StalePlanError as exc:
+        # 试算取数后台账被整体重置：在途计划作废，要求调用方重新发起
+        raise HTTPException(status_code=409, detail=str(exc))
     except StoreError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except ValueError as exc:

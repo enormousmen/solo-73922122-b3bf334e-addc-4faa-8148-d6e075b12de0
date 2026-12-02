@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
@@ -18,6 +19,10 @@ PLAN_SUPERSEDED = "superseded"      # 被更新的试算计划顶替
 
 class StoreError(Exception):
     """业务校验失败（API 层映射为 4xx）。"""
+
+
+class StalePlanError(StoreError):
+    """试算取数后、发布前台账被整体重置，在途计划必须作废、重新发起。"""
 
 
 @dataclass
@@ -53,6 +58,9 @@ class PageStore:
         self._lock = threading.RLock()
         self._pages: Dict[int, Page] = {}
         self._version: int = 0
+        # 台账年代号：每次整体重置 +1，用于作废“取数后、发布前”跨过重置的在途试算。
+        # 与 state_version 区分：普通申请/释放只推进 state_version，不动 epoch。
+        self._epoch: int = 0
         self._plans: Dict[str, PlanRecord] = {}
         self._pending_id: Optional[str] = None
 
@@ -64,9 +72,6 @@ class PageStore:
         if pfn not in self._pages:
             raise StoreError(f"页 {pfn} 不存在")
         return self._pages[pfn]
-
-    def _snapshot_touched(self, pfns: List[int]) -> Dict[int, dict]:
-        return {p: self._get(p).snapshot() for p in pfns}
 
     def _plan_view(self, record: PlanRecord) -> dict:
         r = record.result
@@ -116,6 +121,7 @@ class PageStore:
             self._plans.clear()
             self._pending_id = None
             self._bump()
+            self._epoch += 1
             return {"state_version": self._version, "pages": len(self._pages)}
 
     def state_view(self) -> dict:
@@ -151,7 +157,14 @@ class PageStore:
             return page.snapshot()
 
     # ---------- 批量试算 ----------
-    def create_plan(self, requests: List[dict], move_budget: int) -> dict:
+    def create_plan(
+        self,
+        requests: List[dict],
+        move_budget: int,
+        compute_delay_ms: int = 0,
+    ) -> dict:
+        # 阶段 1（短锁）：校验并冻结试算所需的台账快照。锁只持有拷贝的时间，
+        # 普通页申请/释放与台账重置不会被随后的规划计算阻塞。
         with self._lock:
             if not self._pages:
                 raise StoreError("物理页台账为空，请先录入物理页")
@@ -159,17 +172,44 @@ class PageStore:
             if len(vm_ids) != len(set(vm_ids)):
                 raise StoreError("同一批次中 vm_id 不能重复")
 
+            epoch_at_read = self._epoch
+            version_at_read = self._version
             planner_pages = {
                 pfn: PageState(
-                    pfn=p.pfn, owner=p.owner, movable=p.movable, reserved=p.reserved
+                    pfn=p.pfn,
+                    owner=p.owner,
+                    movable=p.movable,
+                    reserved=p.reserved,
                 )
                 for pfn, p in self._pages.items()
             }
             page_requests = [
                 PageRequest(vm_id=r["vm_id"], size=r["size"]) for r in requests
             ]
-            result = plan_batch(planner_pages, page_requests, move_budget)
 
+        # 阶段 2（锁外）：DFS 规划在冻结快照上进行，期间台账可被任意并发修改。
+        # compute_delay_ms 仅用于演示/测试“试算进行中”的交错操作，生产传 0。
+        if compute_delay_ms > 0:
+            time.sleep(compute_delay_ms / 1000.0)
+        result = plan_batch(planner_pages, page_requests, move_budget)
+        page_snapshots = {
+            pfn: {
+                "pfn": ps.pfn,
+                "owner": ps.owner,
+                "movable": ps.movable,
+                "reserved": ps.reserved,
+            }
+            for pfn, ps in planner_pages.items()
+            if pfn in result.touch_pfns
+        }
+
+        # 阶段 3（短锁）：发布前先比对台账年代号；取数后发生过整体重置则拒绝发布，
+        # 不能在新台账上留下待确认计划。普通申请/释放不推进 epoch，不受影响。
+        with self._lock:
+            if self._epoch != epoch_at_read:
+                raise StalePlanError(
+                    "台账在试算期间被重置，本次试算基于旧台账，请重新发起试算"
+                )
             plan_id = uuid.uuid4().hex[:12]
             if self._pending_id and self._pending_id in self._plans:
                 self._plans[self._pending_id].status = PLAN_SUPERSEDED
@@ -177,8 +217,8 @@ class PageStore:
                 plan_id=plan_id,
                 status=PLAN_PENDING,
                 result=result,
-                version=self._version,
-                page_snapshots=self._snapshot_touched(result.touch_pfns),
+                version=version_at_read,
+                page_snapshots=page_snapshots,
                 move_budget=move_budget,
                 requests=list(requests),
             )
